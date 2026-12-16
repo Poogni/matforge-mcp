@@ -82,7 +82,7 @@ Removes the link into one input.
 ### `set_parameters(graph_id, node, parameters, seed=None)`
 ```json
 {"graph_id": "g1", "node": "colorize_1",
- "parameters": {"gradient": {"interpolation": 1, "points": [
+ "parameters": {"gradient": {"interpolation": "linear", "points": [
    {"pos": 0.0, "color": "#1d3b1a"}, {"pos": 1.0, "color": "#7fa35a"}]}}}
 ```
 Value formats:
@@ -93,8 +93,14 @@ Value formats:
 | color | `"#rrggbb"`, `"#rrggbbaa"`, `[r, g, b, a]`, `{"r":..,"g":..,"b":..,"a":..}` |
 | enum | index, or the option's name or value (e.g. `"Herringbone"`) |
 | boolean | `true` / `false` |
-| gradient | `{"points": [{"pos", "color"} or {"pos", "r", "g", "b", "a"}], "interpolation": 0-3}` |
+| gradient | `{"points": [{"pos", "color"} or {"pos", "r", "g", "b", "a"}], "interpolation": "constant" \| "linear" \| "smooth" \| "cubic"}` (or 0-3) |
 | other | Material Maker's serialized form (`{"type": "Curve", ...}`, `{"type": "Polygon", ...}`, ...) |
+
+Stepped gradients: with `"interpolation": "constant"` each point's `pos` is the **left edge** of
+its colour band, so `[{0, A}, {0.3, B}, {0.7, C}]` gives A on 0-0.3, B on 0.3-0.7 and C on
+0.7-1. The tools convert this to Material Maker's internal paired-stop format. Gradient values
+reported by `get_node` and `set_parameters` use the same friendly form, so they can be passed
+back unchanged.
 
 ### `undo(graph_id)`
 Reverts the last change made through these tools.
@@ -116,6 +122,17 @@ Renders one node output to a PNG and returns it as an image. Greyscale and other
 are converted to a viewable image, the same way the app's preview does. `path` saves the PNG
 to a chosen location; by default it goes to a temp folder.
 
+The result includes `stats` (min, max and mean colour). When the output is a single flat colour
+it adds a `warning` that lists the node's unconnected inputs, and the node's `notes` if it has
+any. A flat output usually means a required input is missing (for example `tiler` needs its
+`in` input) or a parameter is outside a useful range.
+
+`describe_node_type` and `add_node` also return `notes` for nodes with known pitfalls:
+
+- `tiler`: connect the tile shape to `in`; unconnected, the output is black.
+- `bricks3`: `mortar`, `bevel` and `round` are fractions of the row height (1/rows), so with
+  `rows=1` the defaults eat narrow bricks entirely. Use small values or the `bricks` node.
+
 ### `preview_material(graph_id, mesh="sphere", size=512, texture_size=512, uv_scale=1.0, path=None)`
 Exports the material's maps, builds a `StandardMaterial3D` from them and renders it with a sky
 light and a directional light. `mesh` is `sphere`, `cube`, `plane` or `cylinder`. It returns
@@ -130,7 +147,7 @@ Lists the targets the graph's Material node supports. For the standard material 
 `Godot/Godot 4 Standard`, `Unity/3D`, `Unity/HDRP`, `Unity/URP`, `Unreal/Unreal Engine 4`,
 `Unreal/Unreal Engine 5`.
 
-### `export_material(graph_id, output_dir, name="material", profile="Godot/Godot 4 Standard", size=0)`
+### `export_material(graph_id, output_dir, name="material", profile="Godot/Godot 4 Standard", size=0, replace_engine_files=False)`
 Writes the texture maps, plus an engine material file where the profile has one (for example a
 `.tres` for Godot), into `output_dir`. Files are named `<name>_albedo.png`, `<name>_normal.png`,
 and so on. In most profiles, a map is exported only if its Material input is connected. `size`
@@ -138,11 +155,38 @@ is in pixels; `0` uses the material's own size.
 
 Re-exporting overwrites the texture PNGs. Engine material files that already exist are kept:
 Godot `.tres`, Unity `.mat` and `.png.meta`, and GLTF `.gltf`. This is Material Maker's
-command-line behavior, and it preserves edits and Unity GUIDs in your game project. Delete those
-files first if you want them regenerated. The result's `new_files` lists what was actually
-created.
+command-line behavior, and it preserves edits and Unity GUIDs in your game project. Pass
+`replace_engine_files=True` to regenerate them; Unity `.meta` GUIDs are kept either way, so
+references in your scenes stay intact. The result's `new_files` lists what was actually created.
+
+#### Unity profiles
+
+Material Maker's own Unity templates have bugs, so after exporting to `Unity/3D`, `Unity/URP`
+or `Unity/HDRP` the server repairs the files and reports what it did in `unity_fixes`:
+
+- **Colour space.** Only albedo and emission are sRGB. Metal/smoothness, mask map, occlusion,
+  height and normal maps are imported as linear data.
+- **Texture .meta files** are written as clean, space-indented YAML with the normal map marked
+  as a normal map. A `.meta` that Unity has already re-saved only gets its colour space and
+  texture type corrected.
+- **Smoothness.** Unity uses smoothness = 1 - roughness. Without a roughness or metallic map,
+  `_Smoothness` (URP), `_Glossiness` (Built-in) or `_Smoothness` (HDRP) is set to
+  `1 - roughness`. With a map, the scale is 1 and the map's alpha carries smoothness.
+- **.mat file.** The URP `_Smoothness: 0.95)` stray bracket and the mis-indented
+  `_MetallicGlossMap` are fixed. Shader keywords (`_NORMALMAP`, `_PARALLAXMAP`,
+  `_METALLICSPECGLOSSMAP`, `_OCCLUSIONMAP`, `_EMISSION`, HDRP `_MASKMAP`, `_HEIGHTMAP`, ...)
+  are enabled only for maps that exist. `_Metallic` and the base colour follow the Material
+  node's parameters. Texture slots point at the GUIDs in the `.meta` files.
+
+A `.mat` you have edited in Unity (one without Material Maker's broken signature) is left
+alone unless you pass `replace_engine_files=True`. Re-exporting into a folder exported by an
+older version repairs those files.
 
 ## Debug
+
+### `restart_engine()`
+Kills the engine and starts a fresh one. Every open graph is restored from autosave under the
+same `graph_id`. Use it when a long job seems stuck.
 
 ### `bridge_log(lines=40)`
 Shows the end of the engine log with the known-harmless noise filtered out. Check it for shader

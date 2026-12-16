@@ -39,14 +39,37 @@ godot_console.exe --headless --path C:\mm\material-maker --import
 - Make sure the machine has a Vulkan-capable GPU and up-to-date drivers. Rendering needs a real
   rendering device.
 
-## `bridge closed the connection`
+## `... did not finish within N s`
+
+The engine is still working (a large graph or a big export can take minutes). Nothing is lost:
+the engine keeps running, open graphs are kept, and the next call waits for the job to finish.
+Raise `MM_CALL_TIMEOUT` if it happens often, or call `restart_engine` if the job seems stuck.
+
+## `the engine stopped while running ...`
 
 The Godot process exited during a request, which usually means a crash. Look at the end of
-`bridge.log`. The next tool call starts a fresh engine, but graphs that were not saved are lost.
+`bridge.log` (the previous run is kept as `bridge.log.1`). The next tool call starts a fresh
+engine and restores the open graphs from autosave.
+
+## Recovering graphs
+
+Every change to an open graph is mirrored to
+`~/.matforge-mcp/autosave/<session>/<graph_id>.ptex` (the folder is shown by `mm_status`). After
+a restart the graphs come back automatically. If the MCP server itself was closed, open one of
+those `.ptex` files with `load_material`, or in the Material Maker app. The ten most recent
+sessions are kept.
+
+## `The process cannot access the file ... matforge-mcp.exe` on connect
+
+The MCP client launched the server with `uv run matforge-mcp`, which may reinstall the package
+on each launch. Two launches at once then collide on the locked `.exe`. Register the server with
+`uv run --no-sync --directory <repo> python -m matforge_mcp` instead (see the README), and run
+`uv sync` yourself after updating.
 
 ## A render is black or fails
 
-Call `bridge_log`. Shader compile errors from the node's generated GLSL appear there. A
+Check the `warning` in the `render_node` result: it lists unconnected inputs and node notes. Then
+call `bridge_log`. Shader compile errors from the node's generated GLSL appear there. A
 float-parameter expression that does not parse is a common cause.
 
 ## Known harmless log lines
