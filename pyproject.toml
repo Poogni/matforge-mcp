@@ -9,6 +9,11 @@ keywords = ["mcp", "material-maker", "procedural", "pbr", "textures", "godot", "
 requires-python = ">=3.10"
 dependencies = ["mcp>=1.2"]
 
+[project.urls]
+Homepage = "https://github.com/Poogni/matforge-mcp"
+Documentation = "https://github.com/Poogni/matforge-mcp/tree/main/docs"
+Issues = "https://github.com/Poogni/matforge-mcp/issues"
+
 [project.scripts]
 matforge-mcp = "matforge_mcp.server:main"
 

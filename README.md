@@ -58,7 +58,7 @@ See [docs/architecture.md](docs/architecture.md) for the protocol and design.
 ## Install
 
 ```powershell
-git clone https://github.com/<you>/matforge-mcp C:\mm\matforge-mcp
+git clone https://github.com/Poogni/matforge-mcp C:\mm\matforge-mcp
 cd C:\mm\matforge-mcp
 $env:MM_GODOT = "C:\path\to\Godot_v4.7.2-stable_win64_console.exe"
 uv run matforge-mcp setup C:\mm\material-maker
