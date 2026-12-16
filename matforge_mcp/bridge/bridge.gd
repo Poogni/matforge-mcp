@@ -28,6 +28,12 @@ var library_cache : Array = []
 
 var preview_viewport : SubViewport = null
 
+## Every change to a graph is mirrored to <autosave_dir>/<graph_id>.ptex so a crashed or restarted
+## engine can bring the open graphs back (see cmd_restore_autosave).
+var autosave_dir : String = ""
+const MUTATING := [ "new_material", "load_material", "set_graph_data", "add_node", "remove_node",
+	"connect", "disconnect", "set_parameters", "undo", "auto_layout", "save_material" ]
+
 
 func _ready() -> void:
 	var port := DEFAULT_PORT
@@ -35,6 +41,9 @@ func _ready() -> void:
 	for i in args.size():
 		if args[i] == "--port" and i + 1 < args.size():
 			port = int(args[i + 1])
+		elif args[i] == "--autosave-dir" and i + 1 < args.size():
+			autosave_dir = args[i + 1]
+			DirAccess.make_dir_recursive_absolute(autosave_dir)
 	# Keep the (1x1, borderless) window out of the way; rendering still needs a real device.
 	DisplayServer.window_set_position(Vector2i(-10000, -10000))
 	var err := server.listen(port, "127.0.0.1")
@@ -113,7 +122,34 @@ func _run(line : String) -> void:
 		_send({ id=id, error=result.__error })
 	else:
 		_send({ id=id, result=_to_json(result) })
+		if MUTATING.has(str(req.method)):
+			var gid := str(params.get("graph_id", ""))
+			if result is Dictionary and result.has("graph_id"):
+				gid = str(result.graph_id)
+			_autosave(gid)
 	busy = false
+
+
+func _autosave(gid : String) -> void:
+	if autosave_dir == "" or not graphs.has(gid):
+		return
+	var f := FileAccess.open(autosave_dir.path_join(gid + ".ptex"), FileAccess.WRITE)
+	if f == null:
+		return
+	f.store_string(MMLoader.dict_tree_to_string(graphs[gid].serialize()))
+	f.close()
+	_write_autosave_index()
+
+func _write_autosave_index() -> void:
+	if autosave_dir == "":
+		return
+	var index := {}
+	for gid in graphs.keys():
+		index[gid] = { path=graph_paths.get(gid, "") }
+	var f := FileAccess.open(autosave_dir.path_join("index.json"), FileAccess.WRITE)
+	if f != null:
+		f.store_string(JSON.stringify(index, "  "))
+		f.close()
 
 
 # ---------------------------------------------------------------- helpers
@@ -171,9 +207,10 @@ func _push_history(gid : String) -> void:
 	if history[gid].size() > HISTORY_LIMIT:
 		history[gid].pop_front()
 
-func _register_graph(gen : MMGenBase) -> String:
-	var gid := "g%d" % next_graph_id
-	next_graph_id += 1
+func _register_graph(gen : MMGenBase, gid : String = "") -> String:
+	if gid == "":
+		gid = "g%d" % next_graph_id
+		next_graph_id += 1
 	add_child(gen)
 	graphs[gid] = gen
 	history[gid] = []
@@ -235,12 +272,62 @@ func _coerce_value(def : Dictionary, value):
 			return float(value)
 		"gradient":
 			if value is Dictionary and value.has("points"):
-				var points := []
-				for p in value.points:
-					var c : Color = Color.html(p.color) if p.has("color") else Color(p.get("r", 0.0), p.get("g", 0.0), p.get("b", 0.0), p.get("a", 1.0))
-					points.push_back({ pos=float(p.get("pos", 0.0)), r=c.r, g=c.g, b=c.b, a=c.a })
-				return MMType.deserialize_value({ type="Gradient", interpolation=int(value.get("interpolation", 1)), points=points })
+				return _gradient_from_stops(value)
 	return value
+
+const GRADIENT_INTERPOLATIONS := [ "constant", "linear", "smooth", "cubic" ]
+
+## Builds an MMGradient from friendly stops: {"interpolation": 0-3 or name, "points": [{"pos", "color"}]}.
+## With constant (stepped) interpolation each stop's position is the LEFT EDGE of its band: the
+## colour applies from `pos` up to the next stop. Material Maker's own serialized form stores a
+## stepped gradient as pairs of stops around each edge, and its loader moves stops to the
+## midpoints between neighbours, so plain stops must be converted to that paired form first.
+func _gradient_from_stops(value : Dictionary):
+	var interp = value.get("interpolation", 1)
+	if interp is String and not interp.is_valid_int():
+		var n : String = interp.to_lower()
+		if n == "step" or n == "stepped":
+			n = "constant"
+		if n == "smoothstep":
+			n = "smooth"
+		if not GRADIENT_INTERPOLATIONS.has(n):
+			return _err("unknown gradient interpolation '%s' (use constant, linear, smooth or cubic)" % interp)
+		interp = GRADIENT_INTERPOLATIONS.find(n)
+	interp = clampi(int(interp), 0, 3)
+	var stops := []
+	for p in value.points:
+		if not p is Dictionary:
+			return _err("gradient points must be objects like {\"pos\": 0.5, \"color\": \"#ff8800\"}")
+		var c : Color = Color.html(p.color) if p.has("color") else Color(p.get("r", 0.0), p.get("g", 0.0), p.get("b", 0.0), p.get("a", 1.0))
+		stops.push_back({ pos=clampf(float(p.get("pos", 0.0)), 0.0, 1.0), c=c })
+	if stops.is_empty():
+		return _err("a gradient needs at least one point")
+	stops.sort_custom(func(a, b): return a.pos < b.pos)
+	var points := []
+	if interp == 0:
+		var eps := 0.00001
+		points.push_back({ pos=0.0, r=stops[0].c.r, g=stops[0].c.g, b=stops[0].c.b, a=stops[0].c.a })
+		for i in range(1, stops.size()):
+			var prev : Color = stops[i - 1].c
+			var cur : Color = stops[i].c
+			points.push_back({ pos=stops[i].pos - eps, r=prev.r, g=prev.g, b=prev.b, a=prev.a })
+			points.push_back({ pos=stops[i].pos + eps, r=cur.r, g=cur.g, b=cur.b, a=cur.a })
+	else:
+		for s in stops:
+			points.push_back({ pos=s.pos, r=s.c.r, g=s.c.g, b=s.c.b, a=s.c.a })
+	return MMType.deserialize_value({ type="Gradient", interpolation=interp, points=points })
+
+## Friendly form of a gradient, the same one _gradient_from_stops accepts (round-trips exactly).
+func _gradient_to_stops(g) -> Dictionary:
+	var pts := []
+	for p in g.points:
+		pts.push_back({ pos=snappedf(p.v, 0.00001), color="#" + p.c.to_html(p.c.a < 1.0) })
+	return { interpolation=GRADIENT_INTERPOLATIONS[clampi(int(g.interpolation), 0, 3)], points=pts }
+
+func _param_to_json(v):
+	if v is MMGradient:
+		return _gradient_to_stops(v)
+	return _to_json(MMType.serialize_value(v))
 
 func _set_params(gen : MMGenBase, values : Dictionary):
 	var defs := {}
@@ -258,7 +345,7 @@ func _set_params(gen : MMGenBase, values : Dictionary):
 func _describe_params(gen : MMGenBase, with_docs : bool) -> Array:
 	var rv := []
 	for d in gen.get_parameter_defs():
-		var p := { name=d.name, type=d.get("type", ""), value=_to_json(MMType.serialize_value(gen.get_parameter(d.name))) }
+		var p := { name=d.name, type=d.get("type", ""), value=_param_to_json(gen.get_parameter(d.name)) }
 		if with_docs:
 			for k in [ "label", "shortdesc", "longdesc", "min", "max", "step", "default" ]:
 				if d.has(k) and str(d[k]) != "":
@@ -281,7 +368,7 @@ func _describe_ports(defs : Array, with_docs : bool) -> Array:
 	return rv
 
 func _describe_gen(gen : MMGenBase, graph : MMGenGraph, with_docs : bool) -> Dictionary:
-	var d := { name=str(gen.name), type=gen.get_type(), label=gen.get_type_name(),
+	var d := { name=str(gen.name), type=str(gen.model) if gen.model != null else gen.get_type(), label=gen.get_type_name(),
 		position=[ int(gen.position.x), int(gen.position.y) ] }
 	if with_docs and gen.get("shader_model") is Dictionary:
 		var sm : Dictionary = gen.shader_model
@@ -353,7 +440,44 @@ func cmd_close_graph(p : Dictionary):
 	history.erase(gid)
 	graph_paths.erase(gid)
 	graph.queue_free()
+	if autosave_dir != "":
+		DirAccess.remove_absolute(autosave_dir.path_join(gid + ".ptex"))
+		_write_autosave_index()
 	return { closed=gid }
+
+## Reloads graphs mirrored in the autosave folder, keeping their graph_ids.
+func cmd_restore_autosave(p : Dictionary):
+	var dir := str(p.get("dir", autosave_dir))
+	var f := FileAccess.open(dir.path_join("index.json"), FileAccess.READ)
+	if f == null:
+		return { restored=[] }
+	var index = JSON.parse_string(f.get_as_text())
+	f.close()
+	if not index is Dictionary:
+		return { restored=[] }
+	var restored := []
+	var failed := []
+	for gid in index.keys():
+		if graphs.has(gid):
+			continue
+		var file := dir.path_join(gid + ".ptex")
+		var gen = null
+		if FileAccess.file_exists(file):
+			gen = await mm_loader.load_gen(file)
+		if gen == null:
+			failed.push_back(gid)
+			continue
+		_register_graph(gen, gid)
+		var path := str(index[gid].get("path", "")) if index[gid] is Dictionary else ""
+		if path != "":
+			graph_paths[gid] = path
+		restored.push_back(gid)
+		if gid.begins_with("g") and gid.substr(1).is_valid_int():
+			next_graph_id = maxi(next_graph_id, int(gid.substr(1)) + 1)
+	if dir != autosave_dir:
+		for gid in restored:
+			_autosave(gid)
+	return { restored=restored, failed=failed }
 
 func cmd_save_material(p : Dictionary):
 	var graph = _get_graph(p)
@@ -600,7 +724,48 @@ func cmd_render_node(p : Dictionary):
 	var e := image.save_png(path)
 	if e != OK:
 		return _err("could not write " + path)
-	return { path=path, size=size, output=out, output_type=defs[int(out)].get("type", "") }
+	var rv := { path=path, size=size, output=out, output_type=defs[int(out)].get("type", "") }
+	var stats := _image_stats(image)
+	rv["stats"] = stats
+	if stats.flat:
+		var unconnected := []
+		var inputs : Array = gen.get_input_defs()
+		for i in inputs.size():
+			var connected := false
+			for c in graph.connections:
+				if c.to == gen.name and c.to_port == i:
+					connected = true
+					break
+			if not connected:
+				unconnected.push_back(_port_label(inputs[i], i))
+		var w := "output is a flat colour %s." % stats.mean
+		if not unconnected.is_empty():
+			w += " Unconnected inputs: %s (optional *_map inputs are fine to leave empty, but a main input such as tiler's 'in' is not)." % ", ".join(unconnected)
+		w += " Also check parameter ranges (sizes, mortar/bevel, scale) and the upstream nodes; see the node's notes."
+		rv["warning"] = w
+	rv["type"] = str(gen.model) if gen.model != null else gen.get_type()
+	return rv
+
+## Min/max/mean of an RGBA8 image on a sampled grid; `flat` when every channel is constant.
+func _image_stats(image : Image) -> Dictionary:
+	var w := image.get_width()
+	var h := image.get_height()
+	var step := maxi(1, int(min(w, h) / 64))
+	var lo := Color(1, 1, 1, 1)
+	var hi := Color(0, 0, 0, 0)
+	var sum := Color(0, 0, 0, 0)
+	var n := 0
+	for y in range(0, h, step):
+		for x in range(0, w, step):
+			var c := image.get_pixel(x, y)
+			lo = Color(min(lo.r, c.r), min(lo.g, c.g), min(lo.b, c.b), min(lo.a, c.a))
+			hi = Color(max(hi.r, c.r), max(hi.g, c.g), max(hi.b, c.b), max(hi.a, c.a))
+			sum += c
+			n += 1
+	var mean := sum / float(n)
+	var spread : float = max(max(hi.r - lo.r, hi.g - lo.g), max(hi.b - lo.b, hi.a - lo.a))
+	return { min="#" + lo.to_html(false), max="#" + hi.to_html(false), mean="#" + mean.to_html(false),
+		flat=spread < 2.0 / 255.0 }
 
 func cmd_list_export_profiles(p : Dictionary):
 	var graph = _get_graph(p)
@@ -630,9 +795,20 @@ func cmd_export_material(p : Dictionary):
 	await mat.export_material(out_dir.path_join(name), profile, size, true)
 	var files := []
 	for f in _list_files(out_dir):
-		if f.get_file().begins_with(name):
+		var fn : String = f.get_file()
+		if fn.begins_with(name + "_") or fn.begins_with(name + "."):
 			files.push_back(f)
-	return { profile=profile, files=files, new_files=files.filter(func(f): return not before.has(f)) }
+	# What the Material node feeds into the export, so callers can post-process engine files.
+	var connected := []
+	var inputs : Array = mat.get_input_defs()
+	for c in graph.connections:
+		if c.to == mat.name and c.to_port < inputs.size():
+			connected.push_back(str(inputs[c.to_port].get("name", "")))
+	var params := {}
+	for d in mat.get_parameter_defs():
+		params[d.name] = _param_to_json(mat.get_parameter(d.name))
+	return { profile=profile, files=files, new_files=files.filter(func(f): return not before.has(f)),
+		material={ connected=connected, parameters=params } }
 
 func _list_files(dir_path : String) -> Array:
 	var rv := []

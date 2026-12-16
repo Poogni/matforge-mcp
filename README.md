@@ -65,13 +65,18 @@ uv run matforge-mcp setup C:\mm\material-maker
 ```
 
 `setup` clones Material Maker into `C:\mm\material-maker`, copies the bridge into it as
-`mcp_bridge/`, and runs Godot's one-time project import (about 1 minute).
+`mcp_bridge/`, and runs Godot's one-time project import (about 1 minute). The first `uv run`
+also creates the Python environment in `.venv`.
 
 ### Register with Claude Code
 
 ```powershell
-claude mcp add matforge --scope user -e MM_PROJECT=C:\mm\material-maker -e MM_GODOT=C:\path\to\Godot_v4.7.2-stable_win64_console.exe -- uv --directory C:\mm\matforge-mcp run matforge-mcp
+claude mcp add matforge --scope user -e MM_PROJECT=C:\mm\material-maker -e MM_GODOT=C:\path\to\Godot_v4.7.2-stable_win64_console.exe -- uv run --no-sync --directory C:\mm\matforge-mcp python -m matforge_mcp
 ```
+
+`--no-sync` and `python -m` matter: without them `uv` re-checks and may reinstall the package
+on every launch, and two clients starting at once can collide on the locked
+`matforge-mcp.exe`. After `git pull`, run `uv sync` once in the repo folder.
 
 Or add it to a project's `.mcp.json` (see [examples/mcp.json](examples/mcp.json)):
 
@@ -80,7 +85,7 @@ Or add it to a project's `.mcp.json` (see [examples/mcp.json](examples/mcp.json)
   "mcpServers": {
     "matforge": {
       "command": "uv",
-      "args": ["--directory", "C:\\mm\\matforge-mcp", "run", "matforge-mcp"],
+      "args": ["run", "--no-sync", "--directory", "C:\\mm\\matforge-mcp", "python", "-m", "matforge_mcp"],
       "env": {
         "MM_PROJECT": "C:\\mm\\material-maker",
         "MM_GODOT": "C:\\path\\to\\Godot_v4.7.2-stable_win64_console.exe"
@@ -100,6 +105,7 @@ Any other MCP client that can launch a stdio server works the same way.
 | `MM_GODOT` | searched on `PATH`, Desktop, Downloads | Godot 4 executable (`*_console.exe` on Windows) |
 | `MM_LOG_DIR` | `~/.matforge-mcp` | Where `bridge.log` is written |
 | `MM_START_TIMEOUT` | `120` | Seconds to wait for the engine to come up |
+| `MM_CALL_TIMEOUT` | `600` | Seconds a tool waits for the engine before returning (the job keeps running and graphs are kept) |
 
 ## Usage
 
@@ -160,8 +166,9 @@ Measured on an RTX 3060 at 512×512:
 
 ## Limitations
 
-- Graphs live in the engine's memory. Call `save_material` to keep them. If the engine
-  restarts, unsaved graphs are lost.
+- Graphs live in the engine's memory. Call `save_material` to keep them in your project. Every
+  change is also autosaved to `~/.matforge-mcp/autosave/`, and open graphs are restored if the
+  engine restarts.
 - Painting projects (`.mmpp`) and nodes that bake from a loaded mesh are not exposed yet.
 - Material Maker logs some harmless errors to `bridge.log`: Steam not running, and texture
   cleanup at exit.

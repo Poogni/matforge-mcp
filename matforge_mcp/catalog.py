@@ -99,3 +99,22 @@ def categories(project: str) -> dict[str, int]:
         top = e["library_item"].split("/")[0]
         out[top] = out.get(top, 0) + 1
     return out
+
+
+# Pitfalls found in real use, returned with describe_node_type / add_node. Keyed by node type.
+NODE_NOTES: dict[str, list[str]] = {
+    "tiler": [
+        "Connect the tile shape to the 'in' input. Unconnected, the main output is flat black and "
+        "the instance outputs only show random grey per-tile values.",
+    ],
+    "bricks3": [
+        "mortar, bevel and round are fractions of the ROW HEIGHT (1/rows), not of each brick. With "
+        "rows=1 a mortar of 0.1 is 10% of the whole texture on each side, so narrow bricks shrink to "
+        "slivers or vanish (black output). For 1-2 rows use small values (mortar ~0.01-0.03) or the "
+        "'bricks' node, which scales by brick size.",
+    ],
+}
+
+
+def node_notes(node_type: str) -> list[str]:
+    return [n for n in NODE_NOTES.get(node_type, []) if n]

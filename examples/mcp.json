@@ -2,7 +2,7 @@
   "mcpServers": {
     "matforge": {
       "command": "uv",
-      "args": ["--directory", "C:\\mm\\matforge-mcp", "run", "matforge-mcp"],
+      "args": ["run", "--no-sync", "--directory", "C:\\mm\\matforge-mcp", "python", "-m", "matforge_mcp"],
       "env": {
         "MM_PROJECT": "C:\\mm\\material-maker",
         "MM_GODOT": "C:\\path\\to\\Godot_v4.7.2-stable_win64_console.exe"

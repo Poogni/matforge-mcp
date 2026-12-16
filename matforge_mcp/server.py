@@ -17,7 +17,7 @@ except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP, Image
     from mcp.server.fastmcp.exceptions import ToolError
 
-from . import catalog
+from . import catalog, unity_export
 from .bridge_client import Bridge, BridgeError, find_godot, find_project, import_project, install_bridge, log
 
 INSTRUCTIONS = """\
@@ -31,7 +31,12 @@ save_material to keep the editable .ptex (openable in the Material Maker app).
 
 Ports may be given by index or by name. Colors accept '#rrggbb' hex. Enum parameters accept the
 option name. Float parameters also accept expressions. Graphs live in memory in the bridge process:
-save them to keep them. Greyscale heights usually need a 'normal_map' node before the normal input.
+save them to keep them (every change is also autosaved, and graphs are restored if the engine
+restarts). Greyscale heights usually need a 'normal_map' node before the normal input.
+
+render_node reports pixel stats and warns when an output is a flat colour: check the warning, it
+usually means a required input is unconnected or a parameter is out of a useful range. Read the
+`notes` that describe_node_type / add_node return for node-specific pitfalls.
 """
 
 mcp = FastMCP("matforge", instructions=INSTRUCTIONS)
@@ -39,7 +44,7 @@ bridge = Bridge()
 atexit.register(bridge.close)
 
 
-def _call(method: str, timeout: float = 300, **params) -> Any:
+def _call(method: str, timeout: float | None = None, **params) -> Any:
     try:
         return bridge.call(method, timeout=timeout, **{k: v for k, v in params.items() if v is not None})
     except BridgeError as e:
@@ -58,8 +63,23 @@ def _fmt(obj: Any) -> str:
 
 @mcp.tool()
 def mm_status() -> str:
-    """Start the Material Maker engine if needed and report versions, GPU and open graphs."""
-    return _fmt(_call("ping", timeout=180))
+    """Start the Material Maker engine if needed and report versions, GPU, open graphs and the
+    autosave folder."""
+    r = _call("ping", timeout=180)
+    r["autosave_dir"] = str(bridge.autosave_dir)
+    if bridge.last_restore and bridge.last_restore.get("restored"):
+        r["restored_from_autosave"] = bridge.last_restore["restored"]
+    return _fmt(r)
+
+
+@mcp.tool()
+def restart_engine() -> str:
+    """Kill and restart the Material Maker engine, e.g. when a long render seems stuck. Open
+    graphs are restored from autosave with the same graph_ids."""
+    try:
+        return _fmt(bridge.restart())
+    except BridgeError as e:
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -80,13 +100,21 @@ def search_nodes(query: str = "", limit: int = 25) -> str:
 def describe_node_type(type: str | None = None, library_item: str | None = None) -> str:
     """Show a node type's inputs, outputs and parameters (with ranges, defaults, enum options)."""
     data = _node_data(type, library_item)
-    return _fmt(_call("describe_node_type", data=data))
+    return _fmt(_with_notes(_call("describe_node_type", data=data)))
 
 
 @mcp.tool()
 def list_examples() -> str:
     """List the example .ptex materials bundled with Material Maker (good starting points)."""
     return _fmt(catalog.load_catalog(_project())["examples"])
+
+
+def _with_notes(result: Any) -> Any:
+    if isinstance(result, dict):
+        notes = catalog.node_notes(str(result.get("type", "")))
+        if notes:
+            result["notes"] = notes
+    return result
 
 
 def _node_data(type: str | None, library_item: str | None) -> dict:
@@ -163,8 +191,8 @@ def add_node(graph_id: str, type: str | None = None, library_item: str | None = 
     parameters: optional initial values, e.g. {"rows": 8, "color": "#aa5533"}.
     Returns the node's actual name plus its ports and parameters."""
     data = _node_data(type, library_item)
-    return _fmt(_call("add_node", graph_id=graph_id, data=data, name=name,
-                      parameters=parameters, position=position, seed=seed))
+    return _fmt(_with_notes(_call("add_node", graph_id=graph_id, data=data, name=name,
+                                  parameters=parameters, position=position, seed=seed)))
 
 
 @mcp.tool()
@@ -192,8 +220,11 @@ def disconnect_input(graph_id: str, node: str, port: int | str) -> str:
 def set_parameters(graph_id: str, node: str, parameters: dict, seed: float | None = None) -> str:
     """Set one or more parameters on a node, e.g. {"scale_x": 8, "color": "#334455"}.
 
-    Gradients: {"points": [{"pos": 0, "color": "#000000"}, {"pos": 1, "color": "#ffffff"}],
-    "interpolation": 1}. seed (0..1) locks the node's random seed."""
+    Gradients: {"interpolation": "linear", "points": [{"pos": 0, "color": "#000000"},
+    {"pos": 1, "color": "#ffffff"}]}. interpolation is constant (stepped), linear, smooth or cubic.
+    With constant, each point's pos is the LEFT EDGE of its colour band: [{0,A},{0.3,B},{0.7,C}]
+    gives A on 0-0.3, B on 0.3-0.7, C on 0.7-1. Gradient values are reported in this same form.
+    seed (0..1) locks the node's random seed."""
     return _fmt(_call("set_parameters", graph_id=graph_id, node=node, parameters=parameters, seed=seed))
 
 
@@ -228,10 +259,12 @@ def render_node(graph_id: str, node: str, output: int | str = 0, size: int = 512
                 path: str | None = None) -> list:
     """Render one node output to a PNG and show it. Use it to check each step of the graph.
 
+    The result includes pixel `stats` (min/max/mean) and a `warning` when the output is a flat
+    colour, which usually means a missing input or a parameter out of a useful range.
     path: optional destination; by default a temp file."""
     r = _call("render_node", graph_id=graph_id, node=node, output=output, size=size,
               path=str(Path(path).resolve()) if path else None)
-    return [_fmt(r), Image(path=r["path"])]
+    return [_fmt(_with_notes(r) if r.get("warning") else r), Image(path=r["path"])]
 
 
 @mcp.tool()
@@ -257,11 +290,29 @@ def list_export_profiles(graph_id: str) -> str:
 
 @mcp.tool()
 def export_material(graph_id: str, output_dir: str, name: str = "material",
-                    profile: str = "Godot/Godot 4 Standard", size: int = 0) -> str:
+                    profile: str = "Godot/Godot 4 Standard", size: int = 0,
+                    replace_engine_files: bool = False) -> str:
     """Export texture maps (+ engine material file where the profile has one) into output_dir,
-    e.g. straight into your game's assets folder. size: pixels (0 = the material's own size)."""
-    return _fmt(_call("export_material", timeout=900, graph_id=graph_id,
-                      output_dir=str(Path(output_dir).resolve()), name=name, profile=profile, size=size))
+    e.g. straight into your game's assets folder. size: pixels (0 = the material's own size).
+
+    Texture PNGs are always overwritten. Existing engine files (.mat, .tres, .gltf, .meta) are
+    kept so edits and Unity GUIDs survive; replace_engine_files=True regenerates them (Unity
+    .meta GUIDs are still preserved). Unity profiles are post-processed to fix Material Maker's
+    templates: linear colour space for data maps, clean .meta YAML, smoothness = 1 - roughness,
+    and keywords only for the maps that exist (see `unity_fixes` in the result)."""
+    out_dir = Path(output_dir).resolve()
+    if replace_engine_files:
+        for ext in (".mat", ".tres", ".gltf"):
+            f = out_dir / f"{name}{ext}"
+            if f.exists():
+                f.unlink()
+    r = _call("export_material", graph_id=graph_id, output_dir=str(out_dir), name=name,
+              profile=profile, size=size)
+    fixes = unity_export.postprocess(profile, str(out_dir), name, r, replace_engine_files)
+    if fixes:
+        r["unity_fixes"] = fixes
+    r.pop("material", None)
+    return _fmt(r)
 
 
 @mcp.tool()
