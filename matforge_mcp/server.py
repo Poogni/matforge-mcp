@@ -17,7 +17,7 @@ except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP, Image
     from mcp.server.fastmcp.exceptions import ToolError
 
-from . import catalog, unity_export
+from . import catalog, templates, unity_export
 from .bridge_client import Bridge, BridgeError, find_godot, find_project, import_project, install_bridge, log
 
 INSTRUCTIONS = """\
@@ -37,6 +37,11 @@ restarts). Greyscale heights usually need a 'normal_map' node before the normal 
 render_node reports pixel stats and warns when an output is a flat colour: check the warning, it
 usually means a required input is unconnected or a parameter is out of a useful range. Read the
 `notes` that describe_node_type / add_node return for node-specific pitfalls.
+
+Speed and reuse: build_graph adds many nodes and links in one call. Templates (list_templates,
+add_template, harvest_templates, save_template) are reusable sub-graphs and custom shader nodes
+harvested from existing .ptex files; their parameters can be set by label. render_showcase gives a
+displaced 3/4 tile + sphere + flat albedo presentation render (real displacement, not parallax).
 """
 
 mcp = FastMCP("matforge", instructions=INSTRUCTIONS)
@@ -93,13 +98,20 @@ def search_nodes(query: str = "", limit: int = 25) -> str:
     if not query.strip():
         return _fmt({"categories": catalog.categories(project),
                      "hint": "search with words like 'noise', 'tiles', 'warp', 'gradient'"})
-    return _fmt(catalog.search(project, query, limit))
+    rows = catalog.search(project, query, limit)
+    tpl = templates.search(query, 8)
+    if tpl:
+        rows = [{"template": t["template"], "name": t["name"], "description": t.get("description") or
+                 f"saved {t.get('kind')} template, used {t.get('uses', 0)}x"} for t in tpl] + rows
+    return _fmt(rows[:limit + len(tpl)])
 
 
 @mcp.tool()
-def describe_node_type(type: str | None = None, library_item: str | None = None) -> str:
-    """Show a node type's inputs, outputs and parameters (with ranges, defaults, enum options)."""
-    data = _node_data(type, library_item)
+def describe_node_type(type: str | None = None, library_item: str | None = None,
+                       template: str | None = None) -> str:
+    """Show a node type's inputs, outputs and parameters (with ranges, defaults, enum options).
+    Works for a `type`, a `library_item` or a saved `template`."""
+    data = _node_data(type, library_item, template)
     return _fmt(_with_notes(_call("describe_node_type", data=data)))
 
 
@@ -117,7 +129,13 @@ def _with_notes(result: Any) -> Any:
     return result
 
 
-def _node_data(type: str | None, library_item: str | None) -> dict:
+def _node_data(type: str | None, library_item: str | None, template: str | None = None) -> dict:
+    if template:
+        data = templates.node_data(template)
+        if data is None:
+            raise ToolError(f"no template '{template}' (use list_templates, or harvest_templates "
+                            "from .ptex files first)")
+        return data
     if library_item:
         data = catalog.library_data(_project(), library_item)
         if data is None:
@@ -127,17 +145,20 @@ def _node_data(type: str | None, library_item: str | None) -> dict:
         return data
     if type:
         return {"type": type}
-    raise ToolError("give type or library_item")
+    raise ToolError("give type, library_item or template")
 
 
 # ------------------------------------------------------------------ graphs
 
 @mcp.tool()
-def new_material(size_power: int = 11) -> str:
+def new_material(size_power: int = 11, material_type: str = "material") -> str:
     """Create a new empty material graph containing a 'Material' output node.
 
-    size_power: default texture size as a power of two (11 = 2048px). Returns graph_id."""
-    return _fmt(_call("new_material", size=size_power))
+    size_power: default texture size as a power of two (11 = 2048px). Returns graph_id.
+    material_type: "material" (Static PBR) or "material_tesselated" (Static PBR with
+    displacement: same inputs, the depth map drives real tessellation in the Material Maker app;
+    the usual choice for stylized, chunky materials)."""
+    return _fmt(_call("new_material", size=size_power, material_type=material_type))
 
 
 @mcp.tool()
@@ -184,13 +205,18 @@ def get_node(graph_id: str, node: str) -> str:
 @mcp.tool()
 def add_node(graph_id: str, type: str | None = None, library_item: str | None = None,
              name: str | None = None, parameters: dict | None = None,
-             position: list[float] | None = None, seed: float | None = None) -> str:
-    """Add a node to a graph, by `type` (e.g. "bricks", "perlin", "colorize", "normal_map", "blend")
-    or by `library_item` path from search_nodes (presets and composite nodes).
+             position: list[float] | None = None, seed: float | None = None,
+             template: str | None = None) -> str:
+    """Add a node to a graph, by `type` (e.g. "bricks", "perlin", "colorize", "normal_map", "blend"),
+    by `library_item` path from search_nodes (presets and composite nodes), or by `template` name
+    from list_templates (saved sub-graphs and custom shader nodes).
 
-    parameters: optional initial values, e.g. {"rows": 8, "color": "#aa5533"}.
+    parameters: optional initial values, e.g. {"rows": 8, "color": "#aa5533"}. Sub-graph
+    parameters can be given by label too, e.g. {"Cavity Radius": 0.2} for param3.
     Returns the node's actual name plus its ports and parameters."""
-    data = _node_data(type, library_item)
+    data = _node_data(type, library_item, template)
+    if template and not name:
+        name = templates.slug(template)
     return _fmt(_with_notes(_call("add_node", graph_id=graph_id, data=data, name=name,
                                   parameters=parameters, position=position, seed=seed)))
 
@@ -252,6 +278,126 @@ def set_graph_json(data: dict, graph_id: str | None = None) -> str:
     return _fmt(_call("set_graph_data", data=data, graph_id=graph_id))
 
 
+# ------------------------------------------------------------------ batch building
+
+def _parse_endpoint(spec: Any, default_port: int | str = 0) -> tuple[str, int | str]:
+    if isinstance(spec, (list, tuple)):
+        return str(spec[0]), (spec[1] if len(spec) > 1 else default_port)
+    s = str(spec).strip()
+    if ":" in s:
+        node, port = s.rsplit(":", 1)
+        port = port.strip()
+        return node.strip(), int(port) if port.lstrip("-").isdigit() else port
+    return s, default_port
+
+
+@mcp.tool()
+def build_graph(graph_id: str, nodes: list[dict] | None = None,
+                connections: list[Any] | None = None, stop_on_error: bool = False) -> str:
+    """Add many nodes and links in ONE call (much faster than add_node/connect_nodes one by one).
+
+    nodes: [{"id": "height", "type": "fbm2", "parameters": {...}, "seed": 0.3},
+            {"id": "mock", "template": "mockup", "parameters": {"Cavity Radius": 0.2}},
+            {"id": "pal", "library_item": "Filter/Colorize", ...}]
+      `id` is your alias for the node (the actual node name is returned; ids are also tried as
+      names). Each entry takes the same keys as add_node: type | library_item | template,
+      parameters, seed, position, name.
+    connections: ["height:0 -> mock:0", "mock:Normal -> Material:normal",
+                  ["pal", 0, "Material", "albedo"]]
+      Endpoints are "<id or node name>:<port index or name>". Existing nodes such as "Material"
+      can be used directly.
+    Errors are collected and returned (the rest still runs) unless stop_on_error is true."""
+    alias: dict[str, str] = {}
+    created, errors, linked = [], [], []
+    for i, spec in enumerate(nodes or []):
+        spec = dict(spec)
+        nid = str(spec.pop("id", "") or spec.get("name") or f"n{i}")
+        try:
+            data = _node_data(spec.get("type"), spec.get("library_item"), spec.get("template"))
+            name = spec.get("name") or (templates.slug(spec["template"]) if spec.get("template") else None)
+            r = _call("add_node", graph_id=graph_id, data=data, name=name or nid,
+                      parameters=spec.get("parameters"), position=spec.get("position"),
+                      seed=spec.get("seed"), details=False)
+            alias[nid] = r["name"]
+            created.append(f"{nid}={r['name']}" if nid != r["name"] else r["name"])
+        except ToolError as e:
+            errors.append(f"node '{nid}': {e}")
+            if stop_on_error:
+                break
+    if not (errors and stop_on_error):
+        for c in connections or []:
+            try:
+                if isinstance(c, dict):
+                    src, sp = _parse_endpoint(c.get("from"), c.get("from_port", 0))
+                    dst, dp = _parse_endpoint(c.get("to"), c.get("to_port", 0))
+                elif isinstance(c, (list, tuple)) and len(c) == 4:
+                    src, sp, dst, dp = str(c[0]), c[1], str(c[2]), c[3]
+                else:
+                    a, b = str(c).split("->")
+                    src, sp = _parse_endpoint(a)
+                    dst, dp = _parse_endpoint(b)
+                src, dst = alias.get(src, src), alias.get(dst, dst)
+                _call("connect", graph_id=graph_id, **{"from": src, "to": dst}, from_port=sp, to_port=dp)
+                linked.append(f"{src}:{sp}->{dst}:{dp}")
+            except (ToolError, ValueError) as e:
+                errors.append(f"connection {c!r}: {e}")
+                if stop_on_error:
+                    break
+    out: dict[str, Any] = {"nodes": alias, "created": len(created), "connected": len(linked)}
+    if errors:
+        out["errors"] = errors
+    return _fmt(out)
+
+
+# ------------------------------------------------------------------ templates (sub-graphs)
+
+@mcp.tool()
+def list_templates(query: str = "", limit: int = 100) -> str:
+    """List saved node templates: whole sub-graphs (e.g. a height->normal/AO/depth 'Mockup', HBAO,
+    grunge generators, blurs) and custom GLSL shader nodes (e.g. a Kuwahara painterly filter).
+    Shows ports and parameters (with labels). Most-used first. Use add_template / add_node
+    template=... to drop one into a graph."""
+    rows = templates.search(query, limit)
+    if not rows:
+        return _fmt({"templates": [], "dir": str(templates.user_dir()),
+                     "hint": "no templates yet: harvest_templates('<folder of .ptex files>') collects "
+                             "the sub-graphs and custom shaders used in existing materials"})
+    return _fmt(rows)
+
+
+@mcp.tool()
+def add_template(graph_id: str, template: str, name: str | None = None,
+                 parameters: dict | None = None, position: list[float] | None = None,
+                 seed: float | None = None) -> str:
+    """Add a saved template (sub-graph or custom shader node) to a graph. Same as
+    add_node(template=...). parameters may use labels, e.g. {"Roughness": 0.7}."""
+    data = _node_data(None, None, template)
+    return _fmt(_call("add_node", graph_id=graph_id, data=data, name=name or templates.slug(template),
+                      parameters=parameters, position=position, seed=seed))
+
+
+@mcp.tool()
+def harvest_templates(path: str, overwrite: bool = False, min_uses: int = 1,
+                      names: list[str] | None = None) -> str:
+    """Collect the reusable sub-graphs (graph nodes with a label) and custom shader nodes from a
+    .ptex file or a folder of .ptex files into the template library. The most common variant of
+    each is kept. names: only harvest these (e.g. ["Mockup", "HBAO"])."""
+    return _fmt(templates.harvest(str(Path(path).resolve()), overwrite=overwrite,
+                                  min_uses=min_uses, names=names))
+
+
+@mcp.tool()
+def save_template(graph_id: str, node: str, template_name: str, description: str = "",
+                  category: str = "") -> str:
+    """Save one node of a graph (typically a 'graph' sub-graph node or a custom 'shader' node) as a
+    reusable template under template_name."""
+    data = _call("get_graph_data", graph_id=graph_id)
+    for n in data.get("nodes", []):
+        if n.get("name") == node:
+            return _fmt(templates.save(n, template_name, description, category))
+    raise ToolError(f"no node named '{node}' in {graph_id}")
+
+
 # ------------------------------------------------------------------ rendering / export
 
 @mcp.tool()
@@ -280,6 +426,25 @@ def preview_material(graph_id: str, mesh: str = "sphere", size: int = 512,
     if r.get("channel_sheet"):
         out.append(Image(path=r["channel_sheet"]))
     return out
+
+
+@mcp.tool()
+def render_showcase(graph_id: str, path: str | None = None, size: int = 640,
+                    texture_size: int = 1024, tiles: float = 1.0,
+                    displacement: float | None = None, panels: list[str] | None = None) -> list:
+    """Presentation render with REAL displacement: a tessellated tile at 3/4 view under a raking
+    light, a displaced sphere, and the flat albedo, side by side in one image. Use it to judge
+    stylized materials whose look depends on chunky relief (bevels, stones, planks), and for
+    final renders. preview_material only fakes relief with parallax.
+
+    tiles: texture repeats across the tile (the sphere uses twice as many).
+    displacement: world units on a 2-unit tile; default depth_scale * 0.16.
+    panels: any of "tile", "sphere", "flat" (default all three, in that order)."""
+    r = _call("render_showcase", timeout=None, graph_id=graph_id, size=size,
+              texture_size=texture_size, tiles=tiles,
+              displacement=displacement, panels=panels,
+              path=str(Path(path).resolve()) if path else None)
+    return [_fmt(r), Image(path=r["path"])]
 
 
 @mcp.tool()

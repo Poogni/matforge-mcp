@@ -329,16 +329,41 @@ func _param_to_json(v):
 		return _gradient_to_stops(v)
 	return _to_json(MMType.serialize_value(v))
 
+static func _norm_label(s : String) -> String:
+	var out := ""
+	for ch in s.to_lower():
+		if (ch >= "a" and ch <= "z") or (ch >= "0" and ch <= "9"):
+			out += ch
+	return out
+
+## Resolves a parameter key by name, or by its label (sub-graph widgets are named param0, param1...
+## but labelled "Roughness", "Cavity Radius"...). Labels match case- and punctuation-insensitively.
+func _resolve_param_name(defs : Dictionary, key : String) -> String:
+	if defs.has(key):
+		return key
+	var k := _norm_label(key)
+	if k == "":
+		return ""
+	for n in defs.keys():
+		if _norm_label(str(defs[n].get("label", ""))) == k or _norm_label(str(n)) == k:
+			return n
+	return ""
+
 func _set_params(gen : MMGenBase, values : Dictionary):
 	var defs := {}
 	for d in gen.get_parameter_defs():
 		defs[d.name] = d
-	for k in values.keys():
-		if not defs.has(k):
-			return _err("node '%s' has no parameter '%s'. Parameters: %s" % [gen.name, k, ", ".join(defs.keys())])
-		var v = _coerce_value(defs[k], values[k])
+	for key in values.keys():
+		var k := _resolve_param_name(defs, str(key))
+		if k == "":
+			var known := []
+			for n in defs.keys():
+				var l := str(defs[n].get("label", "")).strip_edges().trim_suffix(":")
+				known.push_back(n if l == "" or l == n else "%s (%s)" % [n, l])
+			return _err("node '%s' has no parameter '%s'. Parameters: %s" % [gen.name, key, ", ".join(known)])
+		var v = _coerce_value(defs[k], values[key])
 		if _is_err(v):
-			return _err("parameter '%s': %s" % [k, v.__error])
+			return _err("parameter '%s': %s" % [key, v.__error])
 		gen.set_parameter(k, v)
 	return true
 
@@ -346,6 +371,10 @@ func _describe_params(gen : MMGenBase, with_docs : bool) -> Array:
 	var rv := []
 	for d in gen.get_parameter_defs():
 		var p := { name=d.name, type=d.get("type", ""), value=_param_to_json(gen.get_parameter(d.name)) }
+		# Sub-graph widgets are named param0, param1...: always show their label so they are usable.
+		var lbl := str(d.get("label", "")).strip_edges().trim_suffix(":")
+		if not with_docs and lbl != "" and lbl != str(d.name):
+			p["label"] = lbl
 		if with_docs:
 			for k in [ "label", "shortdesc", "longdesc", "min", "max", "step", "default" ]:
 				if d.has(k) and str(d[k]) != "":
@@ -384,6 +413,31 @@ func _describe_gen(gen : MMGenBase, graph : MMGenGraph, with_docs : bool) -> Dic
 	d.inputs = inputs
 	d.outputs = _describe_ports(gen.get_output_defs(), with_docs)
 	return d
+
+## Waits until Material Maker's dependency manager has rendered every invalidated buffer (the
+## same loop its exporter uses), after letting deferred shader updates run.
+func _wait_buffers(max_ms : int = 60000) -> void:
+	# Polls frame by frame (never awaits mm_deps.updated, which may not fire when nothing is
+	# scheduled). Stops when the queue is empty, when it has not shrunk for ~60 frames (buffers
+	# that can never update, e.g. paused ones), or after max_ms.
+	var start := Time.get_ticks_msec()
+	var last := -1
+	var stalled := 0
+	for i in 3:
+		await get_tree().process_frame
+	while Time.get_ticks_msec() - start < max_ms:
+		var q : int = mm_deps.get_render_queue_size()
+		if q == 0:
+			break
+		if q == last:
+			stalled += 1
+			if stalled > 60:
+				break
+		else:
+			stalled = 0
+			last = q
+		mm_deps.update()
+		await get_tree().process_frame
 
 func _tmp_dir() -> String:
 	var dir := OS.get_user_data_dir().path_join("mcp_tmp").path_join(str(Time.get_ticks_usec()))
@@ -716,6 +770,9 @@ func cmd_render_node(p : Dictionary):
 	if path == "":
 		path = _tmp_dir().path_join("%s_%d.png" % [gen.name, out])
 	DirAccess.make_dir_recursive_absolute(path.get_base_dir())
+	# Buffers (and nodes reading them) are computed asynchronously by mm_deps. Rendering right
+	# after an edit would read stale or empty (black) buffer textures, so wait for the queue.
+	await _wait_buffers()
 	var image : Image = await gen.render_output(int(out), Vector2i(size, size))
 	if image == null or image.is_empty():
 		return _err("render failed (check the bridge log for shader errors)")
@@ -792,6 +849,7 @@ func cmd_export_material(p : Dictionary):
 	var size := int(p.get("size", 0))
 	DirAccess.make_dir_recursive_absolute(out_dir)
 	var before := _list_files(out_dir)
+	await _wait_buffers()
 	await mat.export_material(out_dir.path_join(name), profile, size, true)
 	var files := []
 	for f in _list_files(out_dir):
@@ -828,6 +886,7 @@ func cmd_preview_material(p : Dictionary):
 	var tex_size := clampi(int(p.get("texture_size", 512)), 64, 2048)
 	var size := clampi(int(p.get("size", 512)), 128, 2048)
 	var dir := _tmp_dir()
+	await _wait_buffers()
 	await mat.export_material(dir.path_join("m"), PREVIEW_PROFILE, tex_size, true)
 	var maps := {}
 	for k in [ "albedo", "orm", "normal", "heightmap", "emission" ]:
@@ -982,6 +1041,291 @@ func _render_3d(material : Material, mesh_kind : String, size : int, uv_scale : 
 	var img := preview_viewport.get_texture().get_image()
 	preview_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 	return img
+
+# ---------------------------------------------------------------- showcase render
+
+## A displaced, lit presentation render: a tessellated tile seen at 3/4, a displaced sphere and the
+## flat albedo, side by side. Unlike preview_material (parallax only), the height map really moves
+## vertices, so chunky stylized relief (bevels, stones, planks) reads the way it will in a game
+## with tessellation / a displaced mesh.
+const SHOWCASE_SHADER := """
+shader_type spatial;
+render_mode cull_back, depth_draw_opaque;
+uniform sampler2D albedo_tex : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D orm_tex : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D normal_tex : hint_normal, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D height_tex : filter_linear, repeat_enable;
+uniform sampler2D emission_tex : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform vec4 albedo_color = vec4(1.0);
+uniform float metallic_v = 0.0;
+uniform float roughness_v = 1.0;
+uniform bool use_albedo = false;
+uniform bool use_orm = false;
+uniform bool use_normal = false;
+uniform bool use_height = false;
+uniform bool use_emission = false;
+uniform float normal_scale = 1.0;
+uniform float emission_energy = 1.0;
+uniform float displacement = 0.1;
+uniform float uv_scale = 1.0;
+void vertex() {
+	UV = UV * uv_scale;
+	if (use_height) {
+		float h = textureLod(height_tex, UV, 0.0).r;
+		VERTEX += NORMAL * (h - 0.5) * displacement;
+	}
+}
+void fragment() {
+	vec4 a = use_albedo ? texture(albedo_tex, UV) * albedo_color : albedo_color;
+	ALBEDO = a.rgb;
+	if (use_orm) {
+		vec3 o = texture(orm_tex, UV).rgb;
+		AO = o.r;
+		AO_LIGHT_AFFECT = 0.6;
+		ROUGHNESS = o.g;
+		METALLIC = o.b;
+	} else {
+		ROUGHNESS = roughness_v;
+		METALLIC = metallic_v;
+	}
+	if (use_normal) {
+		NORMAL_MAP = texture(normal_tex, UV).rgb;
+		NORMAL_MAP_DEPTH = normal_scale;
+	}
+	if (use_emission) {
+		EMISSION = texture(emission_tex, UV).rgb * emission_energy;
+	}
+}
+"""
+
+var showcase_viewport : SubViewport = null
+
+func _export_preview_maps(mat : MMGenBase, tex_size : int) -> Dictionary:
+	var dir := _tmp_dir()
+	await _wait_buffers()
+	await mat.export_material(dir.path_join("m"), PREVIEW_PROFILE, tex_size, true)
+	var maps := {}
+	for k in [ "albedo", "orm", "normal", "heightmap", "emission" ]:
+		var f := dir.path_join("m_%s.png" % k)
+		if FileAccess.file_exists(f):
+			var img := Image.load_from_file(f)
+			if img != null:
+				maps[k] = img
+	return { dir=dir, maps=maps }
+
+func _showcase_material(mat : MMGenBase, maps : Dictionary, displacement : float, uv_scale : float) -> ShaderMaterial:
+	var sh := Shader.new()
+	sh.code = SHOWCASE_SHADER
+	var m := ShaderMaterial.new()
+	m.shader = sh
+	var albedo_color = mat.get_parameter("albedo_color") if mat.get_parameter_def("albedo_color").size() > 0 else Color.WHITE
+	m.set_shader_parameter("albedo_color", albedo_color if albedo_color is Color else Color.WHITE)
+	m.set_shader_parameter("metallic_v", _num(mat, "metallic", 0.0))
+	m.set_shader_parameter("roughness_v", _num(mat, "roughness", 1.0))
+	m.set_shader_parameter("normal_scale", _num(mat, "normal", 1.0))
+	m.set_shader_parameter("emission_energy", _num(mat, "emission_energy", 1.0))
+	m.set_shader_parameter("displacement", displacement)
+	m.set_shader_parameter("uv_scale", uv_scale)
+	var slots := { albedo="albedo_tex", orm="orm_tex", normal="normal_tex", heightmap="height_tex", emission="emission_tex" }
+	var flags := { albedo="use_albedo", orm="use_orm", normal="use_normal", heightmap="use_height", emission="use_emission" }
+	for k in slots.keys():
+		if maps.has(k):
+			var img : Image = maps[k].duplicate()
+			if k != "heightmap":
+				img.generate_mipmaps()
+			m.set_shader_parameter(slots[k], ImageTexture.create_from_image(img))
+			m.set_shader_parameter(flags[k], true)
+	return m
+
+func _showcase_viewport() -> SubViewport:
+	if showcase_viewport != null:
+		return showcase_viewport
+	var vp := SubViewport.new()
+	vp.own_world_3d = true
+	vp.transparent_bg = false
+	vp.msaa_3d = Viewport.MSAA_4X
+	add_child(vp)
+	var env := WorldEnvironment.new()
+	var e := Environment.new()
+	var sky := Sky.new()
+	var sky_mat := ProceduralSkyMaterial.new()
+	sky_mat.sky_top_color = Color(0.38, 0.47, 0.62)
+	sky_mat.sky_horizon_color = Color(0.70, 0.68, 0.66)
+	sky_mat.ground_bottom_color = Color(0.14, 0.12, 0.11)
+	sky_mat.ground_horizon_color = Color(0.48, 0.45, 0.42)
+	sky.sky_material = sky_mat
+	e.background_mode = Environment.BG_COLOR
+	e.background_color = Color(0.13, 0.13, 0.15)
+	e.sky = sky
+	e.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+	e.ambient_light_energy = 0.9
+	e.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
+	e.tonemap_mode = Environment.TONE_MAPPER_FILMIC
+	e.ssao_enabled = true
+	e.ssao_radius = 0.6
+	e.ssao_intensity = 1.2
+	e.glow_enabled = true
+	e.glow_intensity = 0.5
+	e.glow_hdr_threshold = 1.2
+	env.environment = e
+	vp.add_child(env)
+	var key := DirectionalLight3D.new()
+	key.name = "Key"
+	key.light_color = Color(1.0, 0.95, 0.86)
+	key.light_energy = 1.9
+	key.shadow_enabled = true
+	key.directional_shadow_max_distance = 12.0
+	vp.add_child(key)
+	var rim := DirectionalLight3D.new()
+	rim.name = "Rim"
+	rim.light_color = Color(0.65, 0.78, 1.0)
+	rim.light_energy = 0.45
+	rim.rotation_degrees = Vector3(-25, 150, 0)
+	vp.add_child(rim)
+	var cam := Camera3D.new()
+	cam.name = "Camera"
+	cam.fov = 32
+	vp.add_child(cam)
+	var mi := MeshInstance3D.new()
+	mi.name = "Mesh"
+	vp.add_child(mi)
+	showcase_viewport = vp
+	return vp
+
+func _render_showcase_panel(material : ShaderMaterial, kind : String, size : int, uv_scale : float) -> Image:
+	var vp := _showcase_viewport()
+	vp.size = Vector2i(size, size)
+	var mi : MeshInstance3D = vp.get_node("Mesh")
+	var cam : Camera3D = vp.get_node("Camera")
+	var key : DirectionalLight3D = vp.get_node("Key")
+	material.set_shader_parameter("uv_scale", uv_scale)
+	if kind == "sphere":
+		var s := SphereMesh.new()
+		s.radius = 1.0
+		s.height = 2.0
+		s.radial_segments = 384
+		s.rings = 192
+		mi.mesh = s
+		mi.rotation_degrees = Vector3(0, 0, 0)
+		cam.position = Vector3(0, 0.55, 4.0)
+		cam.look_at(Vector3.ZERO)
+		key.rotation_degrees = Vector3(-35, -40, 0)
+	else:
+		var pl := PlaneMesh.new()
+		pl.size = Vector2(2, 2)
+		pl.subdivide_width = 511
+		pl.subdivide_depth = 511
+		mi.mesh = pl
+		mi.rotation_degrees = Vector3(0, 0, 0)
+		cam.position = Vector3(0, 3.35, 3.05)
+		cam.look_at(Vector3(0, -0.08, 0.06))
+		# low, raking key light so relief and bevels read
+		key.rotation_degrees = Vector3(-32, -55, 0)
+	mi.material_override = material
+	vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	for i in 5:
+		await RenderingServer.frame_post_draw
+	var img := vp.get_texture().get_image()
+	vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	img.convert(Image.FORMAT_RGBA8)
+	return img
+
+## How visible the wrap-around seam of a texture is: the mean difference between the last and the
+## first column (row), divided by the LARGEST mean difference between any two neighbouring columns
+## (rows) inside the image. Sharp pattern edges inside count too, so a pattern whose mortar line
+## sits on the border scores <= 1. Above ~1.3 the texture does not tile.
+func _seam_axis(img : Image, horizontal : bool) -> float:
+	var w := img.get_width()
+	var h := img.get_height()
+	var n := w if horizontal else h
+	var m := h if horizontal else w
+	var prev := PackedFloat32Array()
+	var diffs := PackedFloat32Array()
+	diffs.resize(n)
+	for i in n:
+		var j := (i + 1) % n
+		var s := 0.0
+		for k in m:
+			var a : Color = img.get_pixel(i, k) if horizontal else img.get_pixel(k, i)
+			var b : Color = img.get_pixel(j, k) if horizontal else img.get_pixel(k, j)
+			s += absf(a.r - b.r) + absf(a.g - b.g) + absf(a.b - b.b)
+		diffs[i] = s / m
+	var edge : float = diffs[n - 1]
+	var inner_max := 0.004
+	for i in n - 1:
+		inner_max = maxf(inner_max, diffs[i])
+	return edge / inner_max
+
+func _seam_score(src : Image) -> Dictionary:
+	var img : Image = src.duplicate()
+	img.convert(Image.FORMAT_RGBA8)
+	img.resize(256, 256, Image.INTERPOLATE_NEAREST)
+	return { x=snappedf(_seam_axis(img, true), 0.01), y=snappedf(_seam_axis(img, false), 0.01) }
+func cmd_render_showcase(p : Dictionary):
+	var graph = _get_graph(p)
+	if _is_err(graph): return graph
+	var mat = _material_node(graph)
+	if mat == null:
+		return _err("graph has no Material node")
+	var tex_size := clampi(int(p.get("texture_size", 1024)), 128, 4096)
+	var size := clampi(int(p.get("size", 640)), 256, 2048)
+	var ex = await _export_preview_maps(mat, tex_size)
+	var maps : Dictionary = ex.maps
+	if maps.is_empty():
+		return _err("the material exported no maps (is anything connected to the Material node?)")
+	var depth := _num(mat, "depth_scale", 0.5)
+	var disp := float(p.get("displacement", -1.0))
+	if disp < 0.0:
+		disp = clampf(depth * 0.16, 0.0, 0.35)
+	var tiles := float(p.get("tiles", 1.0))
+	var material := _showcase_material(mat, maps, disp, tiles)
+	var panels := []
+	var layout : Array = p.get("panels", [ "tile", "sphere", "flat" ])
+	for kind in layout:
+		match str(kind):
+			"tile":
+				panels.push_back(await _render_showcase_panel(material, "tile", size, tiles))
+			"sphere":
+				material.set_shader_parameter("displacement", disp * 0.5)
+				panels.push_back(await _render_showcase_panel(material, "sphere", size, tiles * 2.0))
+				material.set_shader_parameter("displacement", disp)
+			"flat":
+				var src : Image = maps.get("albedo", maps.values()[0]).duplicate()
+				src.convert(Image.FORMAT_RGBA8)
+				# at least 2x2 so tiling seams are obvious
+				var n := maxi(2, int(round(tiles)))
+				var cell := size / n
+				src.resize(cell, cell, Image.INTERPOLATE_LANCZOS)
+				var flat := Image.create(size, size, false, Image.FORMAT_RGBA8)
+				for yy in n:
+					for xx in n:
+						flat.blit_rect(src, Rect2i(0, 0, cell, cell), Vector2i(xx * cell, yy * cell))
+				panels.push_back(flat)
+			_:
+				return _err("unknown panel '%s' (use tile, sphere, flat)" % kind)
+	var sheet := Image.create(size * panels.size(), size, false, Image.FORMAT_RGBA8)
+	for i in panels.size():
+		sheet.blit_rect(panels[i], Rect2i(0, 0, size, size), Vector2i(i * size, 0))
+	var path := str(p.get("path", ""))
+	if path == "":
+		path = str(ex.dir).path_join("showcase.png")
+	DirAccess.make_dir_recursive_absolute(path.get_base_dir())
+	sheet.save_png(path)
+	var rv := { path=path, panels=layout, displacement=disp, texture_size=tex_size, maps={}, tiling={} }
+	var seams := []
+	for k in maps.keys():
+		rv.maps[k] = str(ex.dir).path_join("m_%s.png" % k)
+		if k == "orm":
+			continue
+		var s := _seam_score(maps[k])
+		rv.tiling[k] = s
+		if s.x > 1.3 or s.y > 1.3:
+			seams.push_back("%s (%s)" % [k, "x" if s.x >= s.y else "y"])
+	if not seams.is_empty():
+		rv["warning"] = ("visible tiling seam in: %s. Some node does not tile: check transforms with mode Clamp, " +
+			"blurs/warps/kuwahara run outside a buffer chain, or sdf/shape nodes touching the edge. Find it with " +
+			"render_node on upstream nodes (tile the image mentally: left edge must continue the right edge).") % ", ".join(seams)
+	return rv
 
 func cmd_quit(_p : Dictionary):
 	get_tree().call_deferred("quit")
